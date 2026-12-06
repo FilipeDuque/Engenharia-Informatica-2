@@ -1,0 +1,233 @@
+﻿import io
+import os
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+from pypdf import PdfReader
+
+
+# Inicialização da API
+app = FastAPI(
+    title="Txteste API",
+    description="Backend de geração automática de quizzes a partir de apontamentos usando IA.",
+    version="1.0.0",
+)
+
+
+# Permitir pedidos do Frontend (React / Vite)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Em produção, restringir ao domínio do frontend
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+
+
+# ==========================================
+# 1. ESQUEMAS DE DADOS (JSON ESTRUTURADO)
+# ==========================================
+
+
+
+
+class Pergunta(BaseModel):
+    enunciado: str = Field(
+        description="Enunciado claro e objetivo da pergunta baseada nos apontamentos."
+    )
+    opcoes: list[str] = Field(
+        description="Lista com exatamente 4 opções de resposta (1 correta e 3 distratores plausíveis)."
+    )
+    indice_correta: int = Field(
+        description="Índice de 0 a 3 correspondente à opção correta na lista 'opcoes'."
+    )
+    explicacao: str = Field(
+        description="Breve explicação pedagógica do porquê da resposta estar correta."
+    )
+
+
+
+
+class QuizResponse(BaseModel):
+    titulo: str = Field(
+        description="Título curto e descritivo do quiz baseado no tema dos apontamentos."
+    )
+    perguntas: list[Pergunta]
+
+
+
+
+class TextoRequest(BaseModel):
+    texto: str = Field(
+        ...,
+        min_length=100,
+        max_length=25000,
+        description="Texto dos apontamentos (mínimo 100 caracteres).",
+    )
+    num_perguntas: int = Field(
+        default=5,
+        ge=1,
+        le=15,
+        description="Número de perguntas a gerar (entre 1 e 15).",
+    )
+
+
+
+
+# ==========================================
+# 2. MOTOR DE INTELIGÊNCIA ARTIFICIAL
+# ==========================================
+
+
+
+
+def gerar_quiz_com_ia(texto_apontamentos: str, num_perguntas: int) -> QuizResponse:
+    """Envia o texto para o modelo Gemini e força a resposta no esquema QuizResponse."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="A variável de ambiente GEMINI_API_KEY não está configurada no servidor.",
+        )
+
+
+    client = genai.Client(api_key=api_key)
+
+
+    system_instruction = (
+        "És um professor universitário especialista em avaliação pedagógica. "
+        "A tua tarefa é analisar os apontamentos fornecidos e criar um quiz de escolha múltipla "
+        "em Português de Portugal. "
+        "Regras obrigatórias:\n"
+        "1. Baseia-te EXCLUSIVAMENTE na informação presente nos apontamentos.\n"
+        "2. Cada pergunta deve ter exatamente 4 opções.\n"
+        "3. Os 3 distratores (opções erradas) devem ser plausíveis, lógicos e relacionados com o tema, "
+        "evitando opções absurdas ou obviamente falsas.\n"
+        "4. Garante que 'indice_correta' corresponde exatamente à posição (0, 1, 2 ou 3) da resposta certa."
+    )
+
+
+    prompt = (
+        f"Gera exatamente {num_perguntas} perguntas de escolha múltipla a partir dos seguintes apontamentos:\n\n"
+        f"--- INÍCIO DOS APONTAMENTOS ---\n{texto_apontamentos}\n--- FIM DOS APONTAMENTOS ---"
+    )
+
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=QuizResponse,
+                temperature=0.3,  # Baixa criatividade para manter rigor factual
+            ),
+        )
+        # Valida e converte o JSON devolvido pela IA para o objeto Pydantic
+        return QuizResponse.model_validate_json(response.text)
+
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erro ao comunicar com o modelo de IA: {str(e)}",
+        )
+
+
+
+
+# ==========================================
+# 3. ENDPOINTS DA API
+# ==========================================
+
+
+
+
+@app.get("/")
+def health_check():
+    return {"status": "online", "app": "Txteste API"}
+
+
+
+
+@app.post("/api/quiz/texto", response_model=QuizResponse)
+def criar_quiz_de_texto(pedido: TextoRequest):
+    """US01: Gera um quiz a partir de texto colado diretamente pelo utilizador."""
+    return gerar_quiz_com_ia(pedido.texto, pedido.num_perguntas)
+
+
+
+
+@app.post("/api/quiz/ficheiro", response_model=QuizResponse)
+async def criar_quiz_de_ficheiro(
+    ficheiro: UploadFile = File(...),
+    num_perguntas: int = Form(default=5, ge=1, le=15),
+):
+    """US02: Extrai texto de um ficheiro .pdf ou .txt e gera um quiz."""
+    nome_ficheiro = ficheiro.filename.lower() if ficheiro.filename else ""
+
+
+    if not (nome_ficheiro.endswith(".pdf") or nome_ficheiro.endswith(".txt")):
+        raise HTTPException(
+            status_code=400,
+            detail="Formato não suportado. Envia apenas ficheiros .pdf ou .txt.",
+        )
+
+
+    conteudo_bytes = await ficheiro.read()
+
+
+    # Limite de 5 MB (Critério de Aceitação da US02)
+    if len(conteudo_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(
+            status_code=400,
+            detail="O ficheiro excede o limite máximo permitido de 5 MB.",
+        )
+
+
+    texto_extraido = ""
+
+
+    if nome_ficheiro.endswith(".pdf"):
+        try:
+            leitor_pdf = PdfReader(io.BytesIO(conteudo_bytes))
+            if leitor_pdf.is_encrypted:
+                raise HTTPException(
+                    status_code=400,
+                    detail="O ficheiro PDF está protegido por palavra-passe.",
+                )
+            for pagina in leitor_pdf.pages:
+                texto_extraido += (pagina.extract_text() or "") + "\n"
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(
+                status_code=400,
+                detail="Não foi possível ler o ficheiro PDF. Verifica se não está corrompido.",
+            )
+
+
+    elif nome_ficheiro.endswith(".txt"):
+        try:
+            texto_extraido = conteudo_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            texto_extraido = conteudo_bytes.decode("latin-1")
+
+
+    texto_limpo = texto_extraido.strip()
+
+
+    if len(texto_limpo) < 100:
+        raise HTTPException(
+            status_code=400,
+            detail="O ficheiro contém texto insuficiente (mínimo 100 caracteres) ou é um PDF digitalizado sem texto selecionável.",
+        )
+
+
+    # Limita o texto enviado para evitar ultrapassar limites de tokens em ficheiros gigantes
+    return gerar_quiz_com_ia(texto_limpo[:25000], num_perguntas)
